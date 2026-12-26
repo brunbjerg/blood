@@ -522,6 +522,14 @@ priv fn tt_sync_handle_sig(origin: blood.NominalOrigin) -> blood.Sig {
     }
 }
 
+test "own types: Atomic, Shared and AtomicShared use SharedCell crossing (Portable and Shareable iff T is both)" {
+    assert nominal_crossing(blood.STD_SYNC_ATOMIC_ORIGIN) is NominalCrossing.SharedCell
+    assert nominal_crossing(blood.STD_SYNC_SHARED_ORIGIN) is NominalCrossing.SharedCell
+    assert nominal_crossing(blood.STD_SYNC_ATOMIC_SHARED_ORIGIN) is NominalCrossing.SharedCell
+    let linear_cell = tt_sync_handle_sig(blood.STD_SYNC_ATOMIC_SHARED_ORIGIN)
+    assert crossing_nominal_rule(blood.STD_SYNC_ATOMIC_SHARED_ORIGIN, linear_cell) is NominalCrossing.SharedCell
+}
+
 test "own types: Receiver and Sink use Guard crossing (Portable and Shareable iff T: Portable)" {
     assert nominal_crossing(blood.STD_SYNC_SINK_ORIGIN) is NominalCrossing.Guard
     assert nominal_crossing(blood.STD_SYNC_RECEIVER_ORIGIN) is NominalCrossing.Guard

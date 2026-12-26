@@ -35,6 +35,7 @@ test "concurrency and runtime handle origins match blood.origin.v1 derivation" {
     assert STD_SYNC_MUTEX_ORIGIN == derived_origin("std.sync", "Mutex")
     assert STD_SYNC_ATOMIC_ORIGIN == derived_origin("std.sync", "Atomic")
     assert STD_SYNC_SHARED_ORIGIN == derived_origin("std.sync", "Shared")
+    assert STD_SYNC_ATOMIC_SHARED_ORIGIN == derived_origin("std.sync", "AtomicShared")
     assert STD_SYNC_CHANNEL_ORIGIN == derived_origin("std.sync", "Channel")
     assert STD_SYNC_SINK_ORIGIN == derived_origin("std.sync", "Sink")
     assert STD_SYNC_RECEIVER_ORIGIN == derived_origin("std.sync", "Receiver")
@@ -74,6 +75,7 @@ test "is_interior_mut_origin matches built-in interior-mut origins and excludes 
     assert is_interior_mut_origin(STD_SYNC_ATOMIC_ORIGIN)
     assert is_interior_mut_origin(STD_RT_ATOMIC_CELL_ORIGIN)
     assert !is_interior_mut_origin(STD_SYNC_SHARED_ORIGIN)
+    assert !is_interior_mut_origin(STD_SYNC_ATOMIC_SHARED_ORIGIN)
     assert !is_interior_mut_origin(STD_VEC_ORIGIN)
     assert !is_interior_mut_origin(NominalOrigin { a: 0, b: 0 })
 }
