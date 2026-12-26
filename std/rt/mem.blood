@@ -224,6 +224,7 @@ priv const ROOT_LINUX_PIDFD_STATE: u64 = 260
 pub const ROOT_HOT_TBL_BASE: u64 = 264u64;
 pub const ROOT_HOT_TBL_BUMP: u64 = 272u64;
 pub const ROOT_HOT_TBL_FREE: u64 = 280u64;
+pub const ROOT_DEBT_CHUNKS: u64 = 288u64;
 pub const ROOT_HOT_DLADDR_FP: u64 = 296u64;
 /// Lazily resolved `ntdll.dll` `NtSetInformationFile` entry point (`std/os/win_fd_table.blood`,
 /// `std/sys/pal/win/fs.blood`), initialized once under `ROOT_WIN_NT_STATE` (`0` when unavailable).
@@ -371,7 +372,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..43; words 44..63 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..43):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -434,6 +435,7 @@ pub const TLS_CONT_END: u64 = 336u64;
 /// (`ST_PREEMPT`) on the global root pool page (word 43), or `0` when not attached to a global
 /// pool slot.
 pub const TLS_PREEMPT_PTR: u64 = 344u64;
+pub const TLS_DEBT_NODE: u64 = 352u64;
 /// Bit of [[TLS_JOB_ID]] marking a job forked inline (bit 63), never part of an id.
 pub const JOB_INLINE_BIT: u64 = 0x8000_0000_0000_0000u64;
 /// The id bits of [[TLS_JOB_ID]] (bits 0..62), and so the largest job id.
@@ -500,6 +502,12 @@ pub fn tls_set_buf_head_attach(k: u64, val: u64) {
 @overflow(wrap)
 pub fn tls_set_box16_head_attach(val: u64) {
     rt_store_u64(rt_tls_addr<RtTls>(), TLS_BOX_HEAD_16, val)
+}
+
+@inline
+@overflow(wrap)
+pub fn tls_set_debt_node_attach(node: u64) {
+    rt_store_u64(rt_tls_addr<RtTls>(), TLS_DEBT_NODE, node)
 }
 
 /// VM fibers have typed TLS blocks, not native byte-addressable memory. Relaxed

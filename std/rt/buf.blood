@@ -2684,6 +2684,7 @@ priv fn buf_cache_ext_unused(table: u64) -> bool {
 @overflow(trap)
 pub fn buf_flush() {
     if std.os.target_os() == 3u8 { return () }
+    debt_thread_node_release()
     if std.os.target_os() < 2u8 {
         if rt_prof_active() { rt_prof_flush_thread(true) } else { let _ = rt_prof_try_late_init(true) }
     }

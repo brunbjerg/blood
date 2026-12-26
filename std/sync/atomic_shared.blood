@@ -1,0 +1,374 @@
+namespace std.sync;
+
+priv const DEBT_NONE: u64 = 0u64
+priv const DEBT_CONFIRMED: u64 = 0u64
+priv const DEBT_NO_SLOT: u64 = 0u64
+priv const DEBT_NO_VALUE: u64 = 0u64
+
+priv const DEBT_CONTROL_IDLE: u64 = 0u64
+priv const DEBT_TAG_REPLACEMENT: u64 = 1u64
+priv const DEBT_TAG_GENERATION: u64 = 2u64
+priv const DEBT_TAG_MASK: u64 = 3u64
+priv const DEBT_GENERATION_STEP: u64 = 4u64
+
+pub linear struct AtomicShared<T> { priv slot: Atomic<u64> }
+
+@derive(Copy)
+priv struct DebtRead { value: u64, slot: u64 }
+
+@inline
+priv fn debt_read_missed() -> DebtRead { DebtRead { value: DEBT_NO_VALUE, slot: DEBT_NO_SLOT } }
+
+@inline
+priv fn debt_read_owned(value: u64) -> DebtRead { DebtRead { value, slot: DEBT_NO_SLOT } }
+
+@inline
+priv fn debt_read_lent(value: u64, slot: u64) -> DebtRead { DebtRead { value, slot } }
+
+@inline
+priv fn debt_load_seqcst(addr: u64) -> u64 { std.rt.atomic_load_at<u64>(addr, Ordering.SeqCst) }
+
+@inline
+priv fn debt_load_relaxed(addr: u64) -> u64 { std.rt.atomic_load_at<u64>(addr, Ordering.Relaxed) }
+
+@inline
+priv fn debt_store_relaxed(addr: u64, value: u64) { std.rt.atomic_store_at<u64>(addr, value, Ordering.Relaxed) }
+
+@inline
+priv fn debt_store_seqcst(addr: u64, value: u64) { std.rt.atomic_store_at<u64>(addr, value, Ordering.SeqCst) }
+
+@inline
+priv fn debt_swap_seqcst(addr: u64, value: u64) -> u64 { std.rt.atomic_swap_at<u64>(addr, value, Ordering.SeqCst) }
+
+@inline
+priv fn debt_cas_seqcst(addr: u64, expected: u64, next: u64) -> bool {
+    let (_, won) = std.rt.atomic_cas_at<u64>(addr, expected, next, Ordering.SeqCst, Ordering.SeqCst)
+    won
+}
+
+@inline
+priv fn debt_into_cell<T: std.Portable + std.Shareable>(move next: Shared<T>) -> u64 {
+    let value: u64 = shared_unwrap_ptr<T>(move next)
+    std.rt.debt_check(value != DEBT_NO_VALUE && (value & DEBT_TAG_MASK) == 0u64)
+    value
+}
+
+@inline
+@overflow(wrap)
+priv fn debt_fast_slot(node: u64, index: u64) -> u64 { node + std.rt.DEBT_NODE_FAST_OFF + index * std.rt.DEBT_SLOT_BYTES }
+
+@inline
+@overflow(wrap)
+priv fn debt_slot_storage(slot: u64) -> u64 { slot + std.rt.DEBT_SLOT_STORAGE_OFF }
+
+@inline
+priv fn debt_pay(slot: u64, value: u64) -> bool { debt_cas_seqcst(slot, value, DEBT_NONE) }
+
+priv fn debt_pay_for_storage(slot: u64, value: u64, storage: u64) -> bool {
+    if debt_load_seqcst(slot) != value { return false }
+    let owner: u64 = debt_load_relaxed(debt_slot_storage(slot))
+    if owner != storage && owner != DEBT_CONFIRMED { return false }
+    debt_pay(slot, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn debt_fast_claim(node: u64, value: u64, storage: u64) -> u64 {
+    let cursor: u64 = debt_load_relaxed(node + std.rt.DEBT_NODE_CURSOR_OFF)
+    for step in 0u64..std.rt.DEBT_NODE_FAST_SLOTS {
+        let index: u64 = (step + cursor) % std.rt.DEBT_NODE_FAST_SLOTS
+        let slot: u64 = debt_fast_slot(node, index)
+        if debt_load_relaxed(slot) == DEBT_NONE {
+            debt_store_relaxed(debt_slot_storage(slot), storage)
+            let _ = debt_swap_seqcst(slot, value)
+            debt_store_relaxed(node + std.rt.DEBT_NODE_CURSOR_OFF, index + 1u64)
+            return slot
+        }
+    }
+    DEBT_NO_SLOT
+}
+
+@inline
+priv fn debt_confirm(storage: u64, value: u64, slot: u64) -> DebtRead {
+    if debt_load_seqcst(storage) == value {
+        debt_store_relaxed(debt_slot_storage(slot), DEBT_CONFIRMED)
+        return debt_read_lent(value, slot)
+    }
+    if debt_pay(slot, value) { return debt_read_missed() }
+    debt_read_owned(value)
+}
+
+@inline
+priv fn debt_attempt(node: u64, storage: u64) -> DebtRead {
+    let value: u64 = debt_load_seqcst(storage)
+    let slot: u64 = debt_fast_claim(node, value, storage)
+    if slot == DEBT_NO_SLOT { return debt_read_missed() }
+    debt_confirm(storage, value, slot)
+}
+
+@cold
+priv fn debt_drop<T: std.Portable + std.Shareable>(value: u64) {
+    Shared.release<T>(move shared_alias_raw<T>(value))
+}
+
+priv fn debt_helping_begin(node: u64, storage: u64) -> u64 {
+    let generation: u64 = std.u64.wrapping_add(debt_load_relaxed(node + std.rt.DEBT_NODE_GENERATION_OFF), DEBT_GENERATION_STEP)
+    debt_store_relaxed(node + std.rt.DEBT_NODE_GENERATION_OFF, generation)
+    debt_store_seqcst(debt_slot_storage(node + std.rt.DEBT_NODE_HELPING_OFF), storage)
+    let tagged: u64 = generation | DEBT_TAG_GENERATION
+    let _ = debt_swap_seqcst(node + std.rt.DEBT_NODE_CONTROL_OFF, tagged)
+    tagged
+}
+
+@inline
+priv fn debt_generation_wrapped(tagged: u64) -> bool { tagged == DEBT_TAG_GENERATION }
+
+priv fn debt_helping_offer(node: u64, candidate: u64) {
+    let _ = debt_swap_seqcst(node + std.rt.DEBT_NODE_HELPING_OFF, candidate)
+}
+
+priv fn debt_helping_finish<T: std.Portable + std.Shareable>(node: u64, tagged: u64, candidate: u64) -> u64 {
+    let control: u64 = debt_swap_seqcst(node + std.rt.DEBT_NODE_CONTROL_OFF, DEBT_CONTROL_IDLE)
+    let helped: bool = control != tagged
+    if helped {
+        std.rt.debt_check((control & DEBT_TAG_MASK) == DEBT_TAG_REPLACEMENT)
+    } else {
+        let _ = shared_inc(candidate)
+    }
+    if !debt_pay(node + std.rt.DEBT_NODE_HELPING_OFF, candidate) { debt_drop<T>(candidate) }
+    if helped { control ^ DEBT_TAG_REPLACEMENT } else { candidate }
+}
+
+priv fn debt_fallback<T: std.Portable + std.Shareable>(node: u64, storage: u64) -> (u64, bool) {
+    let tagged: u64 = debt_helping_begin(node, storage)
+    let candidate: u64 = debt_load_seqcst(storage)
+    debt_helping_offer(node, candidate)
+    let owned: u64 = debt_helping_finish<T>(node, tagged, candidate)
+    (owned, debt_generation_wrapped(tagged))
+}
+
+@cold
+priv fn debt_load_slow<T: std.Portable + std.Shareable>(node: u64, borrowed: bool, storage: u64) -> DebtRead {
+    let (owned, wrapped) = debt_fallback<T>(node, storage)
+    if borrowed { std.rt.debt_node_release(node) } else if wrapped { std.rt.debt_thread_node_release() }
+    debt_read_owned(owned)
+}
+
+@inline
+priv fn debt_load<T: std.Portable + std.Shareable>(storage: u64) -> DebtRead {
+    let (node, borrowed) = std.rt.debt_local_node()
+    let read: DebtRead = debt_attempt(node, storage)
+    if read.value == DEBT_NO_VALUE { return debt_load_slow<T>(node, borrowed, storage) }
+    if borrowed { std.rt.debt_node_release(node) }
+    read
+}
+
+@inline
+priv fn debt_own<T: std.Portable + std.Shareable>(read: DebtRead) -> u64 {
+    if read.slot != DEBT_NO_SLOT {
+        let _ = shared_inc(read.value)
+        if !debt_pay(read.slot, read.value) { debt_drop<T>(read.value) }
+    }
+    read.value
+}
+
+@inline
+priv fn debt_load_owned<T: std.Portable + std.Shareable>(storage: u64) -> u64 {
+    debt_own<T>(debt_load<T>(storage))
+}
+
+@inline
+priv fn debt_settle<T: std.Portable + std.Shareable>(read: DebtRead) {
+    if read.slot != DEBT_NO_SLOT && debt_pay(read.slot, read.value) { return }
+    debt_drop<T>(read.value)
+}
+
+@inline(always)
+priv fn debt_unwind_link(unwind: MutexUnwindNode, slot: u64) -> u64 {
+    let depth: u64 = mutex_unwind_depth()
+    if depth == 0u64 || slot == DEBT_NO_SLOT { return MUTEX_UNWIND_SKIP }
+    let at: u64 = mutex_unwind_node_addr(unwind)
+    let poison_sink: u64 = at.wrapping_add(MUTEX_NODE_STATE)
+    mutex_unwind_link_slot(at, poison_sink, slot, depth)
+}
+
+pub fn std.rt.debt_unwind_disown(node: u64) {
+    loop (at: u64 = std.rt.tls_get(TLS_HELD_MUTEX)) {
+        if at == 0u64 { break }
+        let zero_target_at: u64 = at.wrapping_add(MUTEX_NODE_OWNER)
+        let zero_target: u64 = debt_load_relaxed(zero_target_at)
+        if std.u64.wrapping_sub(zero_target, node) < std.rt.DEBT_NODE_BYTES { debt_store_relaxed(zero_target_at, zero_target_at) }
+        continue(debt_load_relaxed(at.wrapping_add(MUTEX_NODE_PREV)))
+    }
+}
+
+priv fn debt_keep_or_own<T: std.Portable + std.Shareable>(read: DebtRead) -> DebtRead {
+    if read.slot == DEBT_NO_SLOT || std.rt.debt_thread_holds(read.slot) { return read }
+    debt_read_owned(debt_own<T>(read))
+}
+
+@cold
+priv fn debt_load_linkable<T: std.Portable + std.Shareable>(storage: u64) -> DebtRead {
+    debt_keep_or_own<T>(debt_load<T>(storage))
+}
+
+priv fn debt_help_once<T: std.Portable + std.Shareable>(reader: u64, storage: u64, control: u64) -> (u64, bool) {
+    if (control & DEBT_TAG_MASK) != DEBT_TAG_GENERATION { return (control, true) }
+    let reading_from: u64 = debt_load_seqcst(debt_slot_storage(reader + std.rt.DEBT_NODE_HELPING_OFF))
+    if reading_from != storage {
+        let again: u64 = debt_load_seqcst(reader + std.rt.DEBT_NODE_CONTROL_OFF)
+        return (again, again == control)
+    }
+    let replacement: u64 = debt_load_owned<T>(storage)
+    let (seen, won) = std.rt.atomic_cas_at<u64>(reader + std.rt.DEBT_NODE_CONTROL_OFF, control, replacement | DEBT_TAG_REPLACEMENT, Ordering.SeqCst, Ordering.SeqCst)
+    if won { return (control, true) }
+    debt_drop<T>(replacement)
+    (seen, false)
+}
+
+priv fn debt_help<T: std.Portable + std.Shareable>(reader: u64, storage: u64) {
+    loop (control: u64 = debt_load_seqcst(reader + std.rt.DEBT_NODE_CONTROL_OFF)) {
+        let (next, settled) = debt_help_once<T>(reader, storage, control)
+        if settled { return }
+        continue(next)
+    }
+}
+
+priv fn debt_pay_node<T: std.Portable + std.Shareable>(node: u64, value: u64, storage: u64) {
+    let _ = std.rt.atomic_fetch_add_at<u64>(node + std.rt.DEBT_NODE_WRITERS_OFF, 1u64, Ordering.Acquire)
+    debt_help<T>(node, storage)
+    for index in 0u64..std.rt.DEBT_NODE_FAST_SLOTS {
+        if debt_pay_for_storage(debt_fast_slot(node, index), value, storage) { let _ = shared_inc(value) }
+    }
+    if debt_pay_for_storage(node + std.rt.DEBT_NODE_HELPING_OFF, value, storage) { let _ = shared_inc(value) }
+    let _ = std.rt.atomic_fetch_sub_at<u64>(node + std.rt.DEBT_NODE_WRITERS_OFF, 1u64, Ordering.Release)
+}
+
+priv fn debt_pay_all<T: std.Portable + std.Shareable>(value: u64, storage: u64) {
+    let first: u64 = std.rt.debt_first_chunk()
+    if first == 0u64 { return }
+    std.rt.debt_thread_node_reserve()
+    let _ = shared_inc(value)
+    loop (chunk: u64 = first) {
+        if chunk == 0u64 { break }
+        for index in 0u64..std.rt.debt_chunk_used(chunk) { debt_pay_node<T>(std.rt.debt_chunk_node(chunk, index), value, storage) }
+        continue(std.rt.debt_chunk_after(chunk))
+    }
+    debt_drop<T>(value)
+}
+
+priv fn debt_view<T: std.Portable + std.Shareable, R: ?Discard>(value: u64, f: |T| -> R from { f }) -> R {
+    let addr: u64 = value + std.rt.shared_off_for(std.mem.align_of<T>())
+    if std.perf.steps() > 0u64 {
+        let lent: view SharedWrap<T> = shared_view_at<SharedWrap<T>>(addr)
+        f(lent.inner)
+    } else {
+        let alias = shared_alias_raw<T>(value)
+        let items: [T] = shared_borrow_slice<T>(alias, addr)
+        let out = f(items[0])
+        let _ = shared_unwrap_ptr<T>(move alias)
+        out
+    }
+}
+
+@cold
+priv fn debt_with_linked<T: std.Portable + std.Shareable, R: ?Discard>(storage: u64, f: |T| -> R from { f }) -> R {
+    let read: DebtRead = debt_load_linkable<T>(storage)
+    defer debt_settle<T>(read)
+    let unwind = mutex_unwind_blank()
+    let token: u64 = debt_unwind_link(unwind, read.slot)
+    defer std.rt.mutex_unwind_leave(token)
+    debt_view<T, R>(read.value, f)
+}
+
+priv fn debt_with_at<T: std.Portable + std.Shareable, R: ?Discard>(storage: u64, f: |T| -> R from { f }) -> R {
+    if mutex_unwind_depth() != 0u64 { return debt_with_linked<T, R>(storage, f) }
+    let read: DebtRead = debt_load<T>(storage)
+    defer debt_settle<T>(read)
+    debt_view<T, R>(read.value, f)
+}
+
+priv fn debt_update_linked<T: std.Portable + std.Shareable>(read: DebtRead, f: |Shared<T>| -> Shared<T>) -> Shared<T> {
+    let unwind = mutex_unwind_blank()
+    let token: u64 = debt_unwind_link(unwind, read.slot)
+    defer std.rt.mutex_unwind_leave(token)
+    let alias = shared_alias_raw<T>(read.value)
+    let next = f(alias)
+    let _ = shared_unwrap_ptr<T>(move alias)
+    next
+}
+
+priv fn debt_swap_at<T: std.Portable + std.Shareable>(storage: u64, move next: Shared<T>) -> Shared<T> {
+    let old: u64 = debt_swap_seqcst(storage, debt_into_cell<T>(move next))
+    debt_pay_all<T>(old, storage)
+    shared_alias_raw<T>(old)
+}
+
+priv fn debt_install<T: std.Portable + std.Shareable>(storage: u64, read: DebtRead, fresh: u64) -> bool {
+    let installed: bool = debt_cas_seqcst(storage, read.value, fresh)
+    if installed { debt_pay_all<T>(read.value, storage) }
+    debt_settle<T>(read)
+    installed
+}
+
+priv fn debt_cas_at<T: std.Portable + std.Shareable>(storage: u64, expected: u64, move next: Shared<T>) -> std.Result<Shared<T>, (Shared<T>, Shared<T>)> {
+    let fresh: u64 = debt_into_cell<T>(move next)
+    loop {
+        let read: DebtRead = debt_load<T>(storage)
+        if read.value != expected {
+            return .Err((shared_alias_raw<T>(debt_own<T>(read)), shared_alias_raw<T>(fresh)))
+        }
+        if debt_install<T>(storage, read, fresh) { return .Ok(shared_alias_raw<T>(expected)) }
+    }
+}
+
+priv fn debt_rcu_at<T: std.Portable + std.Shareable>(storage: u64, f: |Shared<T>| -> Shared<T>) -> Shared<T> {
+    loop {
+        let read: DebtRead = if mutex_unwind_depth() != 0u64 { debt_load_linkable<T>(storage) } else { debt_load<T>(storage) }
+        let fresh: u64 = debt_into_cell<T>(move debt_update_linked<T>(read, f))
+        if debt_install<T>(storage, read, fresh) { return shared_alias_raw<T>(read.value) }
+        debt_drop<T>(fresh)
+    }
+}
+
+pub fn AtomicShared.new<T: std.Portable + std.Shareable>(move initial: Shared<T>) -> AtomicShared<T> {
+    AtomicShared<T> { slot: Atomic.new<u64>(debt_into_cell<T>(move initial)) }
+}
+
+pub fn AtomicShared.with<T: std.Portable + std.Shareable, R: ?Discard>(a: AtomicShared<T>, f: |T| -> R from { f }) -> R {
+    debt_with_at<T, R>(atomic_addr_of(a.slot), f)
+}
+
+@inline
+pub fn AtomicShared.load<T: std.Portable + std.Shareable>(a: AtomicShared<T>) -> Shared<T> {
+    shared_alias_raw<T>(debt_load_owned<T>(atomic_addr_of(a.slot)))
+}
+
+pub fn AtomicShared.swap<T: std.Portable + std.Shareable>(a: AtomicShared<T>, move next: Shared<T>) -> Shared<T> {
+    debt_swap_at<T>(atomic_addr_of(a.slot), move next)
+}
+
+pub fn AtomicShared.store<T: std.Portable + std.Shareable>(a: AtomicShared<T>, move next: Shared<T>) {
+    Shared.release<T>(move AtomicShared.swap<T>(a, move next))
+}
+
+pub fn AtomicShared.compare_and_swap<T: std.Portable + std.Shareable>(a: AtomicShared<T>, current: Shared<T>, move next: Shared<T>) -> std.Result<Shared<T>, (Shared<T>, Shared<T>)> {
+    debt_cas_at<T>(atomic_addr_of(a.slot), shared_ptr_of<T>(current), move next)
+}
+
+pub fn AtomicShared.rcu<T: std.Portable + std.Shareable>(a: AtomicShared<T>, f: |Shared<T>| -> Shared<T>) -> Shared<T> {
+    debt_rcu_at<T>(atomic_addr_of(a.slot), f)
+}
+
+pub fn AtomicShared.into_inner<T: std.Portable + std.Shareable>(move a: AtomicShared<T>) -> Shared<T> {
+    let storage: u64 = atomic_addr_of(a.slot)
+    let value: u64 = debt_load_seqcst(storage)
+    debt_pay_all<T>(value, storage)
+    let AtomicShared { slot } = move a
+    let _ = Atomic.into_inner<u64>(move slot)
+    shared_alias_raw<T>(value)
+}
+
+pub fn AtomicShared.release<T: std.Portable + std.Shareable>(move a: AtomicShared<T>) {
+    Shared.release<T>(move AtomicShared.into_inner<T>(move a))
+}

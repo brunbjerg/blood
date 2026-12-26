@@ -1,0 +1,161 @@
+namespace std.rt;
+
+pub const DEBT_NODE_BYTES: u64 = 256u64
+pub const DEBT_NODE_STATE_OFF: u64 = 0u64
+pub const DEBT_NODE_WRITERS_OFF: u64 = 8u64
+pub const DEBT_NODE_CONTROL_OFF: u64 = 16u64
+pub const DEBT_NODE_HELPING_OFF: u64 = 24u64
+pub const DEBT_NODE_CURSOR_OFF: u64 = 64u64
+pub const DEBT_NODE_GENERATION_OFF: u64 = 72u64
+pub const DEBT_NODE_FAST_OFF: u64 = 128u64
+pub const DEBT_NODE_FAST_SLOTS: u64 = 8u64
+
+pub const DEBT_SLOT_BYTES: u64 = 16u64
+pub const DEBT_SLOT_STORAGE_OFF: u64 = 8u64
+
+pub const DEBT_STATE_UNUSED: u64 = 0u64
+pub const DEBT_STATE_USED: u64 = 1u64
+pub const DEBT_STATE_COOLDOWN: u64 = 2u64
+
+pub const DEBT_CHUNK_BYTES: u64 = 16_384u64
+pub const DEBT_CHUNK_HEADER_BYTES: u64 = 256u64
+pub const DEBT_CHUNK_NODES: u64 = 63u64
+priv const DEBT_CHUNK_USED_OFF: u64 = 0u64
+priv const DEBT_CHUNK_NEXT_OFF: u64 = 8u64
+priv const DEBT_CHUNK_ALIGN: u64 = 128u64
+
+pub fn debt_check(ok: bool) requires ok {}
+
+priv fn debt_chunk_new() -> (u64, u64) {
+    let raw: u64 = rt_alloc_host(DEBT_CHUNK_BYTES + DEBT_CHUNK_ALIGN)
+    debt_check(raw != 0u64)
+    let chunk: u64 = (raw + DEBT_CHUNK_ALIGN - 1u64) & std.u64.wrapping_sub(0u64, DEBT_CHUNK_ALIGN)
+    loop (off: u64 = 0u64) {
+        if off >= DEBT_CHUNK_BYTES { break }
+        std.rt.atomic_store_at<u64>(chunk + off, 0u64, std.sync.Ordering.Relaxed)
+        continue(off + 8u64)
+    }
+    (chunk, raw)
+}
+
+@inline
+pub fn debt_first_chunk() -> u64 {
+    std.rt.atomic_load_at<u64>(root_at(ROOT_DEBT_CHUNKS), std.sync.Ordering.SeqCst)
+}
+
+@inline
+pub fn debt_chunk_after(chunk: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(chunk + DEBT_CHUNK_NEXT_OFF, std.sync.Ordering.SeqCst)
+}
+
+@cold
+priv fn debt_chunk_publish(link: u64) -> u64 {
+    let (fresh, raw) = debt_chunk_new()
+    let (seen, won) = std.rt.atomic_cas_at<u64>(link, 0u64, fresh, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+    if won { return fresh }
+    rt_free_host(raw)
+    seen
+}
+
+@inline
+pub fn debt_chunk_used(chunk: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(chunk + DEBT_CHUNK_USED_OFF, std.sync.Ordering.SeqCst)
+}
+
+@inline
+@overflow(wrap)
+pub fn debt_chunk_node(chunk: u64, index: u64) -> u64 { chunk + DEBT_CHUNK_HEADER_BYTES + index * DEBT_NODE_BYTES }
+
+pub fn debt_node_release(node: u64) {
+    let _ = std.rt.atomic_fetch_add_at<u64>(node + DEBT_NODE_WRITERS_OFF, 1u64, std.sync.Ordering.Acquire)
+    let was: u64 = std.rt.atomic_swap_at<u64>(node + DEBT_NODE_STATE_OFF, DEBT_STATE_COOLDOWN, std.sync.Ordering.Release)
+    let _ = std.rt.atomic_fetch_sub_at<u64>(node + DEBT_NODE_WRITERS_OFF, 1u64, std.sync.Ordering.Release)
+    debt_check(was == DEBT_STATE_USED)
+}
+
+priv fn debt_node_check_cooldown(node: u64) {
+    if std.rt.atomic_load_at<u64>(node + DEBT_NODE_STATE_OFF, std.sync.Ordering.Acquire) != DEBT_STATE_COOLDOWN { return }
+    if std.rt.atomic_load_at<u64>(node + DEBT_NODE_WRITERS_OFF, std.sync.Ordering.Relaxed) != 0u64 { return }
+    let _ = std.rt.atomic_cas_at<u64>(node + DEBT_NODE_STATE_OFF, DEBT_STATE_COOLDOWN, DEBT_STATE_UNUSED, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+}
+
+priv fn debt_node_try_claim(node: u64) -> bool {
+    debt_node_check_cooldown(node)
+    if std.rt.atomic_load_at<u64>(node + DEBT_NODE_STATE_OFF, std.sync.Ordering.Relaxed) != DEBT_STATE_UNUSED { return false }
+    let (_, won) = std.rt.atomic_cas_at<u64>(node + DEBT_NODE_STATE_OFF, DEBT_STATE_UNUSED, DEBT_STATE_USED, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+    won
+}
+
+priv fn debt_chunk_claim(chunk: u64) -> u64 {
+    loop (used: u64 = debt_chunk_used(chunk)) {
+        for index in 0u64..used {
+            let node: u64 = debt_chunk_node(chunk, index)
+            if debt_node_try_claim(node) { return node }
+        }
+        if used >= DEBT_CHUNK_NODES { break 0u64 }
+        let (seen, won) = std.rt.atomic_cas_at<u64>(chunk + DEBT_CHUNK_USED_OFF, used, used + 1u64, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        continue(if won { used + 1u64 } else { seen })
+    }
+}
+
+pub fn debt_node_claim() -> u64 {
+    let published: u64 = debt_first_chunk()
+    let first: u64 = if published != 0u64 { published } else { debt_chunk_publish(root_at(ROOT_DEBT_CHUNKS)) }
+    loop (chunk: u64 = first) {
+        let node: u64 = debt_chunk_claim(chunk)
+        if node != 0u64 { break node }
+        let after: u64 = debt_chunk_after(chunk)
+        continue(if after != 0u64 { after } else { debt_chunk_publish(chunk + DEBT_CHUNK_NEXT_OFF) })
+    }
+}
+
+@inline
+priv fn debt_thread_keeps_node() -> bool {
+    std.perf.steps() == 0u64 && det_sched_slot() == 0u64
+}
+
+@inline
+priv fn debt_thread_node() -> u64 {
+    if std.perf.steps() != 0u64 { return 0u64 }
+    tls_get(TLS_DEBT_NODE)
+}
+
+@cold
+priv fn debt_thread_node_claim() -> u64 {
+    let node: u64 = debt_node_claim()
+    tls_set_debt_node_attach(node)
+    node
+}
+
+@cold
+priv fn debt_local_node_claim() -> (u64, bool) {
+    if debt_thread_keeps_node() { return (debt_thread_node_claim(), false) }
+    (debt_node_claim(), true)
+}
+
+@inline
+pub fn debt_local_node() -> (u64, bool) {
+    let kept: u64 = debt_thread_node()
+    if kept != 0u64 { return (kept, false) }
+    debt_local_node_claim()
+}
+
+@inline
+pub fn debt_thread_node_reserve() {
+    if debt_thread_node() != 0u64 || !debt_thread_keeps_node() { return }
+    let _ = debt_thread_node_claim()
+}
+
+@inline
+pub fn debt_thread_holds(slot: u64) -> bool {
+    let node: u64 = debt_thread_node()
+    node != 0u64 && std.u64.wrapping_sub(slot, node) < DEBT_NODE_BYTES
+}
+
+pub fn debt_thread_node_release() {
+    let node: u64 = debt_thread_node()
+    if node == 0u64 { return }
+    debt_unwind_disown(node)
+    tls_set(TLS_DEBT_NODE, 0u64)
+    debt_node_release(node)
+}

@@ -6658,6 +6658,7 @@ priv fn pool_worker_recover(slot: u64, ctx_a: u64, step_trap: u8) {
 @c_fn("blood_rt_pool_entry") @overflow(trap)
 pub fn pool_thread_entry(arg: u64) -> u64 {
     defer if std.rt.lockdep_active_tls() { std.rt.lockdep_thread_exit() };
+    defer debt_thread_node_release();
     if arg == BLOCKING_ENTRY_ARG { return blocking_worker_main_on(0, true) }
     if arg >= POOL_MAX_SLOTS {
         let tag: u64 = arg & 3;
