@@ -1,0 +1,1097 @@
+namespace std.sync;
+
+priv fn atomic_shared_filled(value: u64) -> Shared<Vec<u64>> {
+    Shared.new<Vec<u64>>(Vec.filled(16u64, value))
+}
+
+priv fn atomic_shared_uniform(items: Vec<u64>) -> u64 {
+    let first: u64 = items[0]
+    for item in items { if item != first { return 0u64 } }
+    first
+}
+
+priv fn atomic_shared_node_state(node: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(node + std.rt.DEBT_NODE_STATE_OFF, Ordering.SeqCst)
+}
+
+priv fn atomic_shared_confirm(reader: u64, tagged: u64, candidate: u64) -> u64 {
+    debt_helping_offer(reader, candidate)
+    debt_helping_finish<u64>(reader, tagged, candidate)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn atomic_shared_read_without_heap(a: AtomicShared<u64>) -> u64 {
+    let lent: u64 = a.with { x => x }
+    let owned = a.load()
+    let seen: u64 = owned.with { x => x }
+    Shared.release<u64>(move owned)
+    lent + seen
+}
+
+test "AtomicShared debt node words fit the runtime node and its root and thread words" {
+    assert std.rt.DEBT_NODE_FAST_OFF + std.rt.DEBT_NODE_FAST_SLOTS * std.rt.DEBT_SLOT_BYTES <= std.rt.DEBT_NODE_BYTES
+    assert std.rt.DEBT_NODE_WRITERS_OFF + 8u64 <= std.rt.DEBT_NODE_CONTROL_OFF
+    assert std.rt.DEBT_NODE_HELPING_OFF + std.rt.DEBT_SLOT_BYTES <= std.rt.DEBT_NODE_BYTES / 4u64
+    assert std.rt.DEBT_NODE_CURSOR_OFF == std.rt.DEBT_NODE_BYTES / 4u64
+    assert std.rt.DEBT_NODE_GENERATION_OFF + 8u64 <= std.rt.DEBT_NODE_FAST_OFF
+    assert std.rt.DEBT_NODE_FAST_OFF == std.rt.DEBT_NODE_BYTES / 2u64
+    assert std.rt.TLS_DEBT_NODE == 352u64 && std.rt.TLS_DEBT_NODE + 8u64 <= std.rt.TLS_BYTES
+    assert (std.rt.ROOT_DEBT_CHUNKS & 7u64) == 0u64
+    assert std.rt.ROOT_HOT_TBL_FREE + 8u64 <= std.rt.ROOT_DEBT_CHUNKS
+    assert std.rt.ROOT_DEBT_CHUNKS + 8u64 <= std.rt.ROOT_HOT_DLADDR_FP
+    assert std.rt.DEBT_CHUNK_HEADER_BYTES + std.rt.DEBT_CHUNK_NODES * std.rt.DEBT_NODE_BYTES == std.rt.DEBT_CHUNK_BYTES
+}
+
+test "AtomicShared: new, with, load, swap, store, into_inner and release keep one reference per holder" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(7u64))
+    assert a.with { x => x } == 7u64
+    let held = a.load()
+    assert held.strong_count() == 2u64
+    assert held.with { x => x } == 7u64
+    let old = a.swap(Shared.new<u64>(9u64))
+    assert old.strong_count() == 2u64
+    assert old.with { x => x } == 7u64
+    Shared.release<u64>(move old)
+    assert held.strong_count() == 1u64
+    Shared.release<u64>(move held)
+    a.store(Shared.new<u64>(11u64))
+    assert a.with { x => x } == 11u64
+    let last = AtomicShared.into_inner<u64>(move a)
+    assert last.strong_count() == 1u64
+    assert last.with { x => x } == 11u64
+    Shared.release<u64>(move last)
+    let b = AtomicShared.new<Vec<u64>>(atomic_shared_filled(3u64))
+    assert b.with { items => atomic_shared_uniform(items) } == 3u64
+    AtomicShared.release<Vec<u64>>(move b)
+}
+
+test "AtomicShared.with keeps its value alive when a store lands inside the closure" {
+    let first = atomic_shared_filled(1u64)
+    let watch = first.share()
+    let a = AtomicShared.new<Vec<u64>>(move first)
+    let seen: u64 = a.with { items =>
+        a.store(atomic_shared_filled(2u64))
+        atomic_shared_uniform(items)
+    }
+    assert seen == 1u64
+    assert watch.strong_count() == 1u64
+    assert a.with { items => atomic_shared_uniform(items) } == 2u64
+    Shared.release<Vec<u64>>(move watch)
+    AtomicShared.release<Vec<u64>>(move a)
+}
+
+test "AtomicShared.with nests inside itself on one thread" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(5u64))
+    let sum: u64 = a.with { x => x + a.with { y => y + a.with { z => z } } }
+    assert sum == 15u64
+    AtomicShared.release<u64>(move a)
+}
+
+test "readers past the fast slots take whole references and a store pays every debt" {
+    let first = Shared.new<u64>(5u64)
+    let watch = first.share()
+    let a = AtomicShared.new<u64>(move first)
+    let storage: u64 = atomic_addr_of(a.slot)
+    let held: Vec<DebtRead> = []
+    for _ in 0u64..20u64 { held.push(debt_load<u64>(storage)) }
+    let lent: u64 = 0u64
+    for pair in held { if pair.slot != DEBT_NO_SLOT { lent += 1u64 } }
+    assert lent == std.rt.DEBT_NODE_FAST_SLOTS
+    assert watch.strong_count() == 2u64 + 20u64 - std.rt.DEBT_NODE_FAST_SLOTS
+    a.store(Shared.new<u64>(6u64))
+    assert watch.strong_count() == 1u64 + 20u64
+    for pair in held { debt_settle<u64>(pair) }
+    assert watch.strong_count() == 1u64
+    assert a.with { x => x } == 6u64
+    Shared.release<u64>(move watch)
+    AtomicShared.release<u64>(move a)
+}
+
+test "AtomicShared reads allocate nothing on the heap" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(4u64))
+    assert a.with { x => x } == 4u64
+    assert atomic_shared_read_without_heap(a) == 8u64
+    AtomicShared.release<u64>(move a)
+}
+
+test "AtomicShared swap hands a loaded value to a reader caught between publishing and confirming" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(5u64))
+    let storage: u64 = atomic_addr_of(a.slot)
+    let reader: u64 = std.rt.debt_node_claim()
+    let tagged: u64 = debt_helping_begin(reader, storage)
+    let old = a.swap(Shared.new<u64>(6u64))
+    let candidate: u64 = debt_load_seqcst(storage)
+    let got = shared_alias_raw<u64>(atomic_shared_confirm(reader, tagged, candidate))
+    assert got.with { x => x } == 6u64
+    assert got.strong_count() == 2u64
+    assert old.strong_count() == 1u64
+    assert debt_load_seqcst(reader + std.rt.DEBT_NODE_CONTROL_OFF) == DEBT_CONTROL_IDLE
+    assert debt_load_seqcst(reader + std.rt.DEBT_NODE_HELPING_OFF) == DEBT_NONE
+    std.rt.debt_node_release(reader)
+    Shared.release<u64>(move got)
+    Shared.release<u64>(move old)
+    AtomicShared.release<u64>(move a)
+}
+
+test "AtomicShared swap replaces the stale candidate of a reader it helped" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(5u64))
+    let storage: u64 = atomic_addr_of(a.slot)
+    let reader: u64 = std.rt.debt_node_claim()
+    let tagged: u64 = debt_helping_begin(reader, storage)
+    let stale: u64 = debt_load_seqcst(storage)
+    let old = a.swap(Shared.new<u64>(6u64))
+    let got = shared_alias_raw<u64>(atomic_shared_confirm(reader, tagged, stale))
+    assert got.with { x => x } == 6u64
+    assert got.strong_count() == 2u64
+    assert old.strong_count() == 1u64
+    assert old.with { x => x } == 5u64
+    std.rt.debt_node_release(reader)
+    Shared.release<u64>(move got)
+    Shared.release<u64>(move old)
+    AtomicShared.release<u64>(move a)
+}
+
+test "a reader drops the surplus when a swap both paid its published debt and handed it a value" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(5u64))
+    let storage: u64 = atomic_addr_of(a.slot)
+    let reader: u64 = std.rt.debt_node_claim()
+    let tagged: u64 = debt_helping_begin(reader, storage)
+    let stale: u64 = debt_load_seqcst(storage)
+    debt_helping_offer(reader, stale)
+    let old = a.swap(Shared.new<u64>(6u64))
+    assert old.strong_count() == 2u64
+    assert debt_load_seqcst(reader + std.rt.DEBT_NODE_HELPING_OFF) == DEBT_NONE
+    let got = shared_alias_raw<u64>(debt_helping_finish<u64>(reader, tagged, stale))
+    assert got.with { x => x } == 6u64
+    assert got.strong_count() == 2u64
+    assert old.strong_count() == 1u64
+    std.rt.debt_node_release(reader)
+    Shared.release<u64>(move got)
+    Shared.release<u64>(move old)
+    AtomicShared.release<u64>(move a)
+}
+
+test "AtomicShared swap leaves a reader of another cell alone" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(5u64))
+    let b = AtomicShared.new<u64>(Shared.new<u64>(8u64))
+    let storage: u64 = atomic_addr_of(a.slot)
+    let reader: u64 = std.rt.debt_node_claim()
+    let tagged: u64 = debt_helping_begin(reader, storage)
+    b.store(Shared.new<u64>(9u64))
+    assert debt_load_seqcst(reader + std.rt.DEBT_NODE_CONTROL_OFF) == tagged
+    let candidate: u64 = debt_load_seqcst(storage)
+    let got = shared_alias_raw<u64>(atomic_shared_confirm(reader, tagged, candidate))
+    assert got.with { x => x } == 5u64
+    assert got.strong_count() == 2u64
+    std.rt.debt_node_release(reader)
+    Shared.release<u64>(move got)
+    AtomicShared.release<u64>(move a)
+    AtomicShared.release<u64>(move b)
+}
+
+test "a swap reaches a reader whose node sits in a later chunk" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(5u64))
+    let storage: u64 = atomic_addr_of(a.slot)
+    let claimed: Vec<u64> = []
+    for _ in 0u64..(2u64 * std.rt.DEBT_CHUNK_NODES + 5u64) { claimed.push(std.rt.debt_node_claim()) }
+    for i in 0u64..claimed.len() {
+        for j in 0u64..i { assert claimed[i] != claimed[j] }
+    }
+    let reader: u64 = claimed[claimed.len() - 1u64]
+    let tagged: u64 = debt_helping_begin(reader, storage)
+    let old = a.swap(Shared.new<u64>(6u64))
+    let candidate: u64 = debt_load_seqcst(storage)
+    let got = shared_alias_raw<u64>(atomic_shared_confirm(reader, tagged, candidate))
+    assert got.with { x => x } == 6u64
+    assert got.strong_count() == 2u64
+    assert old.strong_count() == 1u64
+    let lent: u64 = debt_fast_claim(reader, candidate, storage)
+    assert lent != 0u64
+    debt_store_relaxed(lent + std.rt.DEBT_SLOT_STORAGE_OFF, DEBT_CONFIRMED)
+    a.store(Shared.new<u64>(7u64))
+    assert debt_load_seqcst(lent) == DEBT_NONE
+    assert got.strong_count() == 2u64
+    debt_settle<u64>(debt_read_lent(candidate, lent))
+    assert got.strong_count() == 1u64
+    for node in claimed { std.rt.debt_node_release(node) }
+    Shared.release<u64>(move got)
+    Shared.release<u64>(move old)
+    AtomicShared.release<u64>(move a)
+}
+
+test "debt nodes cool down and are claimed again" {
+    let node: u64 = std.rt.debt_node_claim()
+    assert atomic_shared_node_state(node) == std.rt.DEBT_STATE_USED
+    std.rt.debt_node_release(node)
+    assert atomic_shared_node_state(node) == std.rt.DEBT_STATE_COOLDOWN
+    let again: u64 = std.rt.debt_node_claim()
+    assert again == node
+    assert atomic_shared_node_state(again) == std.rt.DEBT_STATE_USED
+    std.rt.debt_node_release(again)
+}
+
+test "a thread keeps its debt node until its exit hook retires it" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(1u64))
+    assert a.with { x => x } == 1u64
+    let node: u64 = std.rt.tls_get(std.rt.TLS_DEBT_NODE)
+    assert node != 0u64
+    assert atomic_shared_node_state(node) == std.rt.DEBT_STATE_USED
+    assert a.with { x => x } == 1u64
+    assert std.rt.tls_get(std.rt.TLS_DEBT_NODE) == node
+    std.rt.debt_thread_node_release()
+    assert std.rt.tls_get(std.rt.TLS_DEBT_NODE) == 0u64
+    assert atomic_shared_node_state(node) == std.rt.DEBT_STATE_COOLDOWN
+    assert a.with { x => x } == 1u64
+    assert std.rt.tls_get(std.rt.TLS_DEBT_NODE) == node
+    std.rt.debt_thread_node_release()
+    assert std.rt.tls_get(std.rt.TLS_DEBT_NODE) == 0u64
+    assert atomic_shared_node_state(node) == std.rt.DEBT_STATE_COOLDOWN
+    AtomicShared.release<u64>(move a)
+}
+
+priv fn atomic_shared_read_then_node(storage: u64) -> u64 {
+    let _ = debt_with_at<u64, u64>(storage, |x: u64| -> u64 { x })
+    std.rt.tls_get(std.rt.TLS_DEBT_NODE)
+}
+
+test "a dedicated thread gives its debt node back when it ends" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(1u64))
+    let storage: u64 = atomic_addr_of(a.slot)
+    let node: u64 = provide { std.sys.Threads.Live } {
+        match std.sys.Thread.spawn(storage, { move at => atomic_shared_read_then_node(at) }) {
+            .Ok(handle) => std.sys.Thread.join(move handle),
+            .Err => 0u64,
+        }
+    }
+    assert node != 0u64
+    assert atomic_shared_node_state(node) == std.rt.DEBT_STATE_COOLDOWN
+    AtomicShared.release<u64>(move a)
+}
+
+priv fn atomic_shared_cas(a: AtomicShared<u64>, current: Shared<u64>, next: u64) -> (bool, u64, u64) {
+    match a.compare_and_swap(current, Shared.new<u64>(next)) {
+        .Ok(previous) => {
+            let same: bool = shared_ptr_of<u64>(previous) == shared_ptr_of<u64>(current)
+            let seen: u64 = previous.with { x => x }
+            Shared.release<u64>(move previous)
+            (same, seen, 0u64)
+        }
+        .Err(lost) => {
+            let (stored, rejected) = move lost
+            let seen: u64 = stored.with { x => x }
+            let back: u64 = if rejected.strong_count() == 1u64 { rejected.with { x => x } } else { 0u64 }
+            Shared.release<u64>(move stored)
+            Shared.release<u64>(move rejected)
+            (false, seen, back)
+        }
+    }
+}
+
+test "AtomicShared.compare_and_swap returns the previous value and hands a rejected next back" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(1u64))
+    let first = a.load()
+    assert first.strong_count() == 2u64
+    let (installed, replaced, _) = atomic_shared_cas(a, first, 2u64)
+    assert installed && replaced == 1u64
+    assert first.strong_count() == 1u64
+    assert a.with { x => x } == 2u64
+    let (again, stored, rejected) = atomic_shared_cas(a, first, 3u64)
+    assert !again && stored == 2u64 && rejected == 3u64
+    assert a.with { x => x } == 2u64
+    assert first.strong_count() == 1u64
+    Shared.release<u64>(move first)
+    let last = AtomicShared.into_inner<u64>(move a)
+    assert last.strong_count() == 1u64
+    Shared.release<u64>(move last)
+}
+
+test "AtomicShared.compare_and_swap succeeds inside a with that still borrows the replaced value" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(1u64))
+    let first = a.load()
+    let seen: u64 = a.with { x =>
+        let (installed, replaced, _) = atomic_shared_cas(a, first, 2u64)
+        if installed && replaced == 1u64 { x } else { 0u64 }
+    }
+    assert seen == 1u64
+    assert first.strong_count() == 1u64
+    assert a.with { x => x } == 2u64
+    Shared.release<u64>(move first)
+    let last = AtomicShared.into_inner<u64>(move a)
+    assert last.strong_count() == 1u64
+    Shared.release<u64>(move last)
+}
+
+test "AtomicShared.rcu returns the replaced value and runs its update again when a store lands first" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(1u64))
+    let first = a.load()
+    let calls = Atomic.new<u64>(0u64)
+    let rejected_at = Atomic.new<u64>(0u64)
+    let replaced = a.rcu { current =>
+        let next = Shared.new<u64>(current.with { x => x } + 1u64)
+        if calls.fetch_add(1u64, Ordering.Relaxed) == 0u64 {
+            rejected_at.store(shared_unwrap_ptr<u64>(next.share()), Ordering.Relaxed)
+            a.store(Shared.new<u64>(100u64))
+        }
+        next
+    }
+    assert replaced.with { x => x } == 100u64
+    assert replaced.strong_count() == 1u64
+    Shared.release<u64>(move replaced)
+    assert Atomic.into_inner(move calls) == 2u64
+    let rejected = shared_alias_raw<u64>(Atomic.into_inner(move rejected_at))
+    assert rejected.with { x => x } == 2u64
+    assert rejected.strong_count() == 1u64
+    Shared.release<u64>(move rejected)
+    assert first.strong_count() == 1u64
+    Shared.release<u64>(move first)
+    assert a.with { x => x } == 101u64
+    let last = AtomicShared.into_inner<u64>(move a)
+    assert last.strong_count() == 1u64
+    Shared.release<u64>(move last)
+}
+
+test "an install that loses to a store settles its read and leaves the new value with the caller" {
+    let first = Shared.new<u64>(1u64)
+    let watch = first.share()
+    let a = AtomicShared.new<u64>(move first)
+    let storage: u64 = atomic_addr_of(a.slot)
+    let lent: DebtRead = debt_load<u64>(storage)
+    assert lent.slot != DEBT_NO_SLOT
+    a.store(Shared.new<u64>(2u64))
+    assert watch.strong_count() == 2u64
+    let fresh = Shared.new<u64>(3u64)
+    assert !debt_install<u64>(storage, lent, shared_ptr_of<u64>(fresh))
+    assert watch.strong_count() == 1u64
+    assert fresh.strong_count() == 1u64
+    assert a.with { x => x } == 2u64
+    let second: DebtRead = debt_load<u64>(storage)
+    let replaced: u64 = second.value
+    assert debt_install<u64>(storage, second, shared_unwrap_ptr<u64>(move fresh))
+    assert debt_load_seqcst(second.slot) == DEBT_NONE
+    let previous = shared_alias_raw<u64>(replaced)
+    assert previous.with { x => x } == 2u64
+    assert previous.strong_count() == 1u64
+    Shared.release<u64>(move previous)
+    assert a.with { x => x } == 3u64
+    Shared.release<u64>(move watch)
+    let last = AtomicShared.into_inner<u64>(move a)
+    assert last.strong_count() == 1u64
+    Shared.release<u64>(move last)
+}
+
+test "AtomicShared.rcu installs a handle the update already holds" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(1u64))
+    let kept = Shared.new<u64>(9u64)
+    let replaced = a.rcu { _current => kept.share() }
+    assert replaced.with { x => x } == 1u64
+    assert replaced.strong_count() == 1u64
+    Shared.release<u64>(move replaced)
+    assert kept.strong_count() == 2u64
+    assert a.with { x => x } == 9u64
+    AtomicShared.release<u64>(move a)
+    assert kept.strong_count() == 1u64
+    Shared.release<u64>(move kept)
+}
+
+test "compare_and_swap and rcu keep every count when the fast slots are full and the read is owned" {
+    let pin = AtomicShared.new<u64>(Shared.new<u64>(0u64))
+    let a = AtomicShared.new<u64>(Shared.new<u64>(1u64))
+    let held: Vec<DebtRead> = []
+    for _ in 0u64..std.rt.DEBT_NODE_FAST_SLOTS { held.push(debt_load<u64>(atomic_addr_of(pin.slot))) }
+    for read in held { assert read.slot != DEBT_NO_SLOT }
+    let probe: DebtRead = debt_load<u64>(atomic_addr_of(a.slot))
+    assert probe.slot == DEBT_NO_SLOT
+    debt_settle<u64>(probe)
+    let first = a.load()
+    assert first.strong_count() == 2u64
+    let (installed, replaced, _) = atomic_shared_cas(a, first, 2u64)
+    assert installed && replaced == 1u64
+    assert first.strong_count() == 1u64
+    let (again, stored, rejected) = atomic_shared_cas(a, first, 3u64)
+    assert !again && stored == 2u64 && rejected == 3u64
+    let previous = a.rcu { current => Shared.new<u64>(current.with { x => x } + 10u64) }
+    assert previous.with { x => x } == 2u64
+    assert previous.strong_count() == 1u64
+    Shared.release<u64>(move previous)
+    assert a.with { x => x } == 12u64
+    for read in held { debt_settle<u64>(read) }
+    Shared.release<u64>(move first)
+    let last = AtomicShared.into_inner<u64>(move a)
+    assert last.strong_count() == 1u64
+    Shared.release<u64>(move last)
+    let pinned = AtomicShared.into_inner<u64>(move pin)
+    assert pinned.strong_count() == 1u64
+    Shared.release<u64>(move pinned)
+}
+
+@derive(Copy)
+priv struct AtomicSharedBump { storage: u64, ready_at: u64, need: u32, rounds: u64, by_compare_and_swap: bool }
+
+priv fn atomic_shared_add_by_compare_and_swap(storage: u64) {
+    loop {
+        let current = shared_alias_raw<u64>(debt_load_owned<u64>(storage))
+        let next = Shared.new<u64>(current.with { x => x } + 1u64)
+        let installed: bool = match debt_cas_at<u64>(storage, shared_ptr_of<u64>(current), move next) {
+            .Ok(previous) => {
+                Shared.release<u64>(move previous)
+                true
+            }
+            .Err(lost) => {
+                let (stored, rejected) = move lost
+                Shared.release<u64>(move stored)
+                Shared.release<u64>(move rejected)
+                false
+            }
+        }
+        Shared.release<u64>(move current)
+        if installed { break () }
+        continue
+    }
+}
+
+priv fn atomic_shared_bump_worker(job: AtomicSharedBump) -> u64 {
+    let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_at, 1u32, Ordering.AcqRel)
+    loop {
+        if std.rt.atomic_load_at<u32>(job.ready_at, Ordering.Acquire) >= job.need { break () }
+        continue
+    }
+    for _ in 0u64..job.rounds {
+        if job.by_compare_and_swap {
+            atomic_shared_add_by_compare_and_swap(job.storage)
+        } else {
+            Shared.release<u64>(move debt_rcu_at<u64>(job.storage, |current: Shared<u64>| -> Shared<u64> { Shared.new<u64>(current.with { x => x } + 1u64) }))
+        }
+    }
+    job.rounds
+}
+
+priv fn atomic_shared_bump_threads(job: AtomicSharedBump, index: u64) -> u64 needs { std.sys.Threads } {
+    if index == job.need.to_u64() { return 0u64 }
+    match std.sys.Thread.spawn(job, { move mine => atomic_shared_bump_worker(mine) }) {
+        .Ok(handle) => {
+            let later: u64 = atomic_shared_bump_threads(job, index + 1u64)
+            std.sys.Thread.join(move handle) + later
+        }
+        .Err => {
+            let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_at, job.need, Ordering.AcqRel)
+            0u64
+        }
+    }
+}
+
+priv fn atomic_shared_bump_total(by_compare_and_swap: bool) -> (u64, u64, u64) {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(0u64))
+    let ready = Atomic.new<u32>(0u32)
+    let job = AtomicSharedBump { storage: atomic_addr_of(a.slot), ready_at: atomic_addr_of(ready), need: 8u32, rounds: 2000u64, by_compare_and_swap }
+    let done: u64 = provide { std.sys.Threads.Live } { atomic_shared_bump_threads(job, 0u64) }
+    let _ = Atomic.into_inner(move ready)
+    let last = AtomicShared.into_inner<u64>(move a)
+    let count: u64 = last.strong_count()
+    let total: u64 = last.with { x => x }
+    Shared.release<u64>(move last)
+    (done, total, count)
+}
+
+test "AtomicShared.rcu loses no update when 8 threads each add 2,000 times" {
+    let (done, total, count) = atomic_shared_bump_total(false)
+    assert done == 16000u64
+    assert total == 16000u64
+    assert count == 1u64
+}
+
+test "AtomicShared.compare_and_swap loses no update when 8 threads each add 2,000 times" {
+    let (done, total, count) = atomic_shared_bump_total(true)
+    assert done == 16000u64
+    assert total == 16000u64
+    assert count == 1u64
+}
+
+test "a zero-filled node is an empty node and a Shared box leaves the tag bits free" {
+    assert DEBT_NONE == 0u64 && DEBT_CONFIRMED == 0u64 && DEBT_NO_SLOT == 0u64 && DEBT_NO_VALUE == 0u64
+    assert DEBT_CONTROL_IDLE == 0u64 && std.rt.DEBT_STATE_UNUSED == 0u64
+    assert (DEBT_TAG_REPLACEMENT | DEBT_TAG_GENERATION) == DEBT_TAG_MASK && DEBT_GENERATION_STEP == DEBT_TAG_MASK + 1u64
+    let claimed: Vec<u64> = []
+    claimed.push(std.rt.debt_node_claim())
+    let chunk: u64 = std.rt.debt_first_chunk()
+    loop (used: u64 = std.rt.debt_chunk_used(chunk)) {
+        if used >= std.rt.DEBT_CHUNK_NODES { break }
+        let next: u64 = std.rt.debt_node_claim()
+        claimed.push(next)
+        let grown: u64 = std.rt.debt_chunk_used(chunk)
+        if grown == used { continue(used) }
+        assert next == std.rt.debt_chunk_node(chunk, grown - 1u64)
+        for off in 1u64..std.rt.DEBT_NODE_BYTES / 8u64 { assert debt_load_seqcst(next + off * 8u64) == 0u64 }
+        break
+    }
+    assert claimed.len() >= 2u64
+    for node in claimed { std.rt.debt_node_release(node) }
+    let small = Shared.new<u8>(1u8)
+    let wide = Shared.new<Vec<u64>>(Vec.filled(1u64, 1u64))
+    assert shared_ptr_of<u8>(small) != 0u64 && (shared_ptr_of<u8>(small) & DEBT_TAG_MASK) == 0u64
+    assert (shared_ptr_of<Vec<u64>>(wide) & DEBT_TAG_MASK) == 0u64
+    Shared.release<u8>(move small)
+    Shared.release<Vec<u64>>(move wide)
+}
+
+test "a node whose generation counter wraps is given up and its recorded debts still settle" {
+    let first = Shared.new<u64>(5u64)
+    let watch = first.share()
+    let a = AtomicShared.new<u64>(move first)
+    let storage: u64 = atomic_addr_of(a.slot)
+    assert a.with { x => x } == 5u64
+    let node: u64 = std.rt.tls_get(std.rt.TLS_DEBT_NODE)
+    assert node != 0u64
+    debt_store_relaxed(node + std.rt.DEBT_NODE_GENERATION_OFF, std.u64.wrapping_sub(0u64, DEBT_GENERATION_STEP))
+    let held: Vec<DebtRead> = []
+    for _ in 0u64..std.rt.DEBT_NODE_FAST_SLOTS { held.push(debt_load<u64>(storage)) }
+    for read in held { assert read.slot != DEBT_NO_SLOT }
+    let ninth: DebtRead = debt_load<u64>(storage)
+    assert ninth.slot == DEBT_NO_SLOT && ninth.value == held[0].value
+    assert debt_load_relaxed(node + std.rt.DEBT_NODE_GENERATION_OFF) == 0u64
+    assert std.rt.tls_get(std.rt.TLS_DEBT_NODE) == 0u64
+    assert atomic_shared_node_state(node) == std.rt.DEBT_STATE_COOLDOWN
+    assert watch.strong_count() == 3u64
+    a.store(Shared.new<u64>(6u64))
+    assert watch.strong_count() == 2u64 + std.rt.DEBT_NODE_FAST_SLOTS
+    for read in held { debt_settle<u64>(read) }
+    debt_settle<u64>(ninth)
+    assert watch.strong_count() == 1u64
+    assert a.with { x => x } == 6u64
+    assert std.rt.tls_get(std.rt.TLS_DEBT_NODE) != 0u64
+    Shared.release<u64>(move watch)
+    AtomicShared.release<u64>(move a)
+}
+
+test "an unconfirmed debt is paid only by a swap on the cell it was read from" {
+    let first = Shared.new<u64>(5u64)
+    let watch = first.share()
+    let a = AtomicShared.new<u64>(first.share())
+    let b = AtomicShared.new<u64>(move first)
+    let value: u64 = shared_ptr_of<u64>(watch)
+    let reader: u64 = std.rt.debt_node_claim()
+    let slot: u64 = debt_fast_claim(reader, value, atomic_addr_of(a.slot))
+    assert slot != DEBT_NO_SLOT
+    assert watch.strong_count() == 3u64
+    b.store(Shared.new<u64>(6u64))
+    assert debt_load_seqcst(slot) == value
+    assert watch.strong_count() == 2u64
+    a.store(Shared.new<u64>(7u64))
+    assert debt_load_seqcst(slot) == DEBT_NONE
+    assert watch.strong_count() == 2u64
+    debt_settle<u64>(debt_read_lent(value, slot))
+    assert watch.strong_count() == 1u64
+    let c = AtomicShared.new<u64>(watch.share())
+    let confirmed: u64 = debt_fast_claim(reader, value, atomic_addr_of(a.slot))
+    debt_store_relaxed(debt_slot_storage(confirmed), DEBT_CONFIRMED)
+    c.store(Shared.new<u64>(8u64))
+    assert debt_load_seqcst(confirmed) == DEBT_NONE
+    assert watch.strong_count() == 2u64
+    debt_settle<u64>(debt_read_lent(value, confirmed))
+    assert watch.strong_count() == 1u64
+    std.rt.debt_node_release(reader)
+    Shared.release<u64>(move watch)
+    AtomicShared.release<u64>(move a)
+    AtomicShared.release<u64>(move b)
+    AtomicShared.release<u64>(move c)
+}
+
+test "a reader that lost the race takes back an unpaid debt and owns a paid one" {
+    let first = Shared.new<u64>(5u64)
+    let watch = first.share()
+    let a = AtomicShared.new<u64>(move first)
+    let storage: u64 = atomic_addr_of(a.slot)
+    let value: u64 = shared_ptr_of<u64>(watch)
+    let reader: u64 = std.rt.debt_node_claim()
+    let won: u64 = debt_fast_claim(reader, value, storage)
+    let lent: DebtRead = debt_confirm(storage, value, won)
+    assert lent.value == value && lent.slot == won
+    assert debt_load_relaxed(debt_slot_storage(won)) == DEBT_CONFIRMED
+    assert watch.strong_count() == 2u64
+    debt_settle<u64>(lent)
+    let paid: u64 = debt_fast_claim(reader, value, storage)
+    a.store(Shared.new<u64>(6u64))
+    assert watch.strong_count() == 2u64
+    let owned: DebtRead = debt_confirm(storage, value, paid)
+    assert owned.value == value && owned.slot == DEBT_NO_SLOT
+    assert watch.strong_count() == 2u64
+    debt_settle<u64>(owned)
+    assert watch.strong_count() == 1u64
+    let late: u64 = debt_fast_claim(reader, value, storage)
+    let missed: DebtRead = debt_confirm(storage, value, late)
+    assert missed.value == DEBT_NO_VALUE && missed.slot == DEBT_NO_SLOT
+    assert debt_load_seqcst(late) == DEBT_NONE
+    assert watch.strong_count() == 1u64
+    std.rt.debt_node_release(reader)
+    Shared.release<u64>(move watch)
+    AtomicShared.release<u64>(move a)
+}
+
+test "a writer whose help loses to a newer control word drops its replacement and looks again" {
+    let first = Shared.new<u64>(5u64)
+    let watch = first.share()
+    let a = AtomicShared.new<u64>(move first)
+    let b = AtomicShared.new<u64>(Shared.new<u64>(8u64))
+    let storage: u64 = atomic_addr_of(a.slot)
+    let reader: u64 = std.rt.debt_node_claim()
+    let stale: u64 = debt_helping_begin(reader, storage)
+    let tagged: u64 = debt_helping_begin(reader, storage)
+    assert stale != tagged
+    let (seen, settled) = debt_help_once<u64>(reader, storage, stale)
+    assert seen == tagged && !settled
+    assert debt_load_seqcst(reader + std.rt.DEBT_NODE_CONTROL_OFF) == tagged
+    assert watch.strong_count() == 2u64
+    let (changed, moved_on) = debt_help_once<u64>(reader, atomic_addr_of(b.slot), stale)
+    assert changed == tagged && !moved_on
+    let (same, elsewhere) = debt_help_once<u64>(reader, atomic_addr_of(b.slot), tagged)
+    assert same == tagged && elsewhere
+    assert debt_load_seqcst(reader + std.rt.DEBT_NODE_CONTROL_OFF) == tagged
+    let (_, helped) = debt_help_once<u64>(reader, storage, tagged)
+    assert helped
+    assert watch.strong_count() == 3u64
+    let got = shared_alias_raw<u64>(atomic_shared_confirm(reader, tagged, debt_load_seqcst(storage)))
+    assert got.with { x => x } == 5u64
+    assert watch.strong_count() == 3u64
+    std.rt.debt_node_release(reader)
+    Shared.release<u64>(move got)
+    Shared.release<u64>(move watch)
+    AtomicShared.release<u64>(move a)
+    AtomicShared.release<u64>(move b)
+}
+
+test "a writer leaves a reader that is on the slow path for another cell alone" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(5u64))
+    let b = AtomicShared.new<u64>(Shared.new<u64>(8u64))
+    let reader: u64 = std.rt.debt_node_claim()
+    let tagged: u64 = debt_helping_begin(reader, atomic_addr_of(b.slot))
+    debt_help<u64>(reader, atomic_addr_of(a.slot))
+    assert debt_load_seqcst(reader + std.rt.DEBT_NODE_CONTROL_OFF) == tagged
+    debt_help<u64>(reader, atomic_addr_of(b.slot))
+    let control: u64 = debt_load_seqcst(reader + std.rt.DEBT_NODE_CONTROL_OFF)
+    assert (control & DEBT_TAG_MASK) == DEBT_TAG_REPLACEMENT
+    let got = shared_alias_raw<u64>(atomic_shared_confirm(reader, tagged, debt_load_seqcst(atomic_addr_of(b.slot))))
+    assert got.with { x => x } == 8u64
+    assert got.strong_count() == 2u64
+    std.rt.debt_node_release(reader)
+    Shared.release<u64>(move got)
+    AtomicShared.release<u64>(move a)
+    AtomicShared.release<u64>(move b)
+}
+
+test "a node in cooldown is not claimed while a writer still walks it" {
+    let node: u64 = std.rt.debt_node_claim()
+    std.rt.debt_node_release(node)
+    let _ = std.rt.atomic_fetch_add_at<u64>(node + std.rt.DEBT_NODE_WRITERS_OFF, 1u64, Ordering.Acquire)
+    let other: u64 = std.rt.debt_node_claim()
+    assert other != node
+    assert atomic_shared_node_state(node) == std.rt.DEBT_STATE_COOLDOWN
+    let _ = std.rt.atomic_fetch_sub_at<u64>(node + std.rt.DEBT_NODE_WRITERS_OFF, 1u64, Ordering.Release)
+    let again: u64 = std.rt.debt_node_claim()
+    assert again == node
+    std.rt.debt_node_release(other)
+    std.rt.debt_node_release(again)
+}
+
+priv fn atomic_shared_replay_unwind() -> bool {
+    let head: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+    if std.rt.atomic_load_at<u64>(head.wrapping_add(MUTEX_NODE_DEPTH), Ordering.Acquire) != std.rt.tls_get(TLS_EXPORT_DEPTH) { return false }
+    let previous: u64 = std.rt.atomic_load_at<u64>(head.wrapping_add(MUTEX_NODE_PREV), Ordering.Acquire)
+    let state_at: u64 = std.rt.atomic_load_at<u64>(head.wrapping_add(MUTEX_NODE_STATE), Ordering.Acquire)
+    let owner_at: u64 = std.rt.atomic_load_at<u64>(head.wrapping_add(MUTEX_NODE_OWNER), Ordering.Acquire)
+    std.rt.atomic_store_at<u64>(owner_at, 0u64, Ordering.Release)
+    let _ = std.rt.atomic_swap_at<u32>(state_at, MUTEX_POISONED, Ordering.AcqRel)
+    std.rt.tls_set(TLS_HELD_MUTEX, previous)
+    true
+}
+
+test "a trap unwind takes back the debt of the borrow it skips, and a debt a writer already paid stays counted" {
+    let first = Shared.new<u64>(5u64)
+    let watch = first.share()
+    let a = AtomicShared.new<u64>(move first)
+    let storage: u64 = atomic_addr_of(a.slot)
+    let depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH)
+    let head: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth + 1u64)
+    let read: DebtRead = debt_load_linkable<u64>(storage)
+    assert read.slot != DEBT_NO_SLOT
+    let unwind = mutex_unwind_blank()
+    let token: u64 = debt_unwind_link(unwind, read.slot)
+    assert token == head
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == mutex_unwind_node_addr(unwind)
+    assert debt_load_relaxed(mutex_unwind_node_addr(unwind).wrapping_add(MUTEX_NODE_DEPTH)) == depth + 1u64
+    assert debt_load_relaxed(mutex_unwind_node_addr(unwind).wrapping_add(MUTEX_NODE_OWNER)) == read.slot
+    assert atomic_shared_replay_unwind()
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == head
+    assert debt_load_seqcst(read.slot) == DEBT_NONE
+    assert watch.strong_count() == 2u64
+    let paid: DebtRead = debt_load_linkable<u64>(storage)
+    assert paid.slot != DEBT_NO_SLOT
+    let second = mutex_unwind_blank()
+    let _ = debt_unwind_link(second, paid.slot)
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+    a.store(Shared.new<u64>(6u64))
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth + 1u64)
+    assert watch.strong_count() == 2u64
+    assert atomic_shared_replay_unwind()
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == head
+    assert debt_load_seqcst(paid.slot) == DEBT_NONE
+    assert watch.strong_count() == 2u64
+    debt_drop<u64>(paid.value)
+    assert watch.strong_count() == 1u64
+    Shared.release<u64>(move watch)
+    AtomicShared.release<u64>(move a)
+}
+
+test "a read on a node the thread does not keep is owned before it could be linked for a trap unwind" {
+    let first = Shared.new<u64>(5u64)
+    let watch = first.share()
+    let a = AtomicShared.new<u64>(move first)
+    let storage: u64 = atomic_addr_of(a.slot)
+    let value: u64 = shared_ptr_of<u64>(watch)
+    assert a.with { x => x } == 5u64
+    let kept: DebtRead = debt_load<u64>(storage)
+    assert kept.slot != DEBT_NO_SLOT && std.rt.debt_thread_holds(kept.slot)
+    let still_lent: DebtRead = debt_keep_or_own<u64>(kept)
+    assert still_lent.slot == kept.slot
+    assert watch.strong_count() == 2u64
+    debt_settle<u64>(still_lent)
+    let borrowed_node: u64 = std.rt.debt_node_claim()
+    let foreign: DebtRead = debt_confirm(storage, value, debt_fast_claim(borrowed_node, value, storage))
+    assert foreign.slot != DEBT_NO_SLOT && !std.rt.debt_thread_holds(foreign.slot)
+    std.rt.debt_node_release(borrowed_node)
+    let owned: DebtRead = debt_keep_or_own<u64>(foreign)
+    assert owned.value == value && owned.slot == DEBT_NO_SLOT
+    assert debt_load_seqcst(foreign.slot) == DEBT_NONE
+    assert watch.strong_count() == 3u64
+    let unwind = mutex_unwind_blank()
+    let head: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+    let depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH)
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth + 1u64)
+    let token: u64 = debt_unwind_link(unwind, owned.slot)
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+    assert token == MUTEX_UNWIND_SKIP
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == head
+    debt_settle<u64>(owned)
+    assert watch.strong_count() == 2u64
+    let paid_node: u64 = std.rt.debt_node_claim()
+    let paid: DebtRead = debt_confirm(storage, value, debt_fast_claim(paid_node, value, storage))
+    assert paid.slot != DEBT_NO_SLOT
+    std.rt.debt_node_release(paid_node)
+    a.store(Shared.new<u64>(6u64))
+    assert debt_load_seqcst(paid.slot) == DEBT_NONE
+    assert watch.strong_count() == 2u64
+    let kept_alive: DebtRead = debt_keep_or_own<u64>(paid)
+    assert kept_alive.value == value && kept_alive.slot == DEBT_NO_SLOT
+    assert watch.strong_count() == 2u64
+    debt_settle<u64>(kept_alive)
+    assert watch.strong_count() == 1u64
+    Shared.release<u64>(move watch)
+    AtomicShared.release<u64>(move a)
+}
+
+test "with and rcu inside an export frame own their read on a thread that borrows its node" {
+    let first = Shared.new<u64>(5u64)
+    let watch = first.share()
+    let a = AtomicShared.new<u64>(move first)
+    std.rt.debt_thread_node_release()
+    let scratch: u64 = std.rt.debt_node_claim()
+    let depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH)
+    let head: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+    let scheduler: u64 = std.rt.tls_get(std.rt.TLS_DET_SCHED)
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+    defer std.rt.tls_set(std.rt.TLS_DET_SCHED, scheduler)
+    std.rt.tls_set(std.rt.TLS_DET_SCHED, scratch + std.rt.DEBT_NODE_GENERATION_OFF + 8u64)
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth + 1u64)
+    let during_with: u64 = a.with { _x => if std.rt.tls_get(TLS_HELD_MUTEX) == head { watch.strong_count() } else { 0u64 } }
+    let during_rcu = Atomic.new<u64>(0u64)
+    let replaced = a.rcu { current =>
+        if std.rt.tls_get(TLS_HELD_MUTEX) == head { during_rcu.store(watch.strong_count(), Ordering.Relaxed) }
+        Shared.new<u64>(current.with { x => x } + 1u64)
+    }
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+    std.rt.tls_set(std.rt.TLS_DET_SCHED, scheduler)
+    assert during_with == 3u64
+    assert Atomic.into_inner(move during_rcu) == 3u64
+    assert std.rt.tls_get(std.rt.TLS_DEBT_NODE) == 0u64
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == head
+    Shared.release<u64>(move replaced)
+    assert watch.strong_count() == 1u64
+    assert a.with { x => x } == 6u64
+    std.rt.debt_node_release(scratch)
+    Shared.release<u64>(move watch)
+    AtomicShared.release<u64>(move a)
+}
+
+test "giving up the kept node turns the trap unwind away from its slots and from nothing else" {
+    let first = Shared.new<u64>(5u64)
+    let watch = first.share()
+    let a = AtomicShared.new<u64>(move first)
+    let storage: u64 = atomic_addr_of(a.slot)
+    let lock_owner = Atomic.new<u64>(77u64)
+    let depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH)
+    let head: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth + 1u64)
+    let outer: DebtRead = debt_load_linkable<u64>(storage)
+    let inner: DebtRead = debt_load_linkable<u64>(storage)
+    assert outer.slot != DEBT_NO_SLOT && inner.slot != DEBT_NO_SLOT && outer.slot != inner.slot
+    let outer_link = mutex_unwind_blank()
+    let lock_link = mutex_unwind_blank()
+    let inner_link = mutex_unwind_blank()
+    let _ = debt_unwind_link(outer_link, outer.slot)
+    let lock_at: u64 = mutex_unwind_node_addr(lock_link)
+    let _ = mutex_unwind_link_slot(lock_at, lock_at.wrapping_add(MUTEX_NODE_STATE), atomic_addr_of(lock_owner), depth + 1u64)
+    let _ = debt_unwind_link(inner_link, inner.slot)
+    let outer_target_at: u64 = mutex_unwind_node_addr(outer_link).wrapping_add(MUTEX_NODE_OWNER)
+    let lock_target_at: u64 = lock_at.wrapping_add(MUTEX_NODE_OWNER)
+    let inner_target_at: u64 = mutex_unwind_node_addr(inner_link).wrapping_add(MUTEX_NODE_OWNER)
+    assert debt_load_relaxed(outer_target_at) == outer.slot
+    assert debt_load_relaxed(inner_target_at) == inner.slot
+    std.rt.debt_thread_node_release()
+    assert debt_load_relaxed(inner_target_at) == inner_target_at
+    assert debt_load_relaxed(lock_target_at) == atomic_addr_of(lock_owner)
+    assert debt_load_relaxed(outer_target_at) == outer_target_at
+    assert atomic_shared_replay_unwind()
+    assert debt_load_seqcst(inner.slot) == inner.value
+    assert lock_owner.load(Ordering.Relaxed) == 77u64
+    assert atomic_shared_replay_unwind()
+    assert lock_owner.load(Ordering.Relaxed) == 0u64
+    assert atomic_shared_replay_unwind()
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == head
+    assert debt_load_seqcst(outer.slot) == outer.value
+    assert watch.strong_count() == 2u64
+    debt_settle<u64>(inner)
+    debt_settle<u64>(outer)
+    assert debt_load_seqcst(outer.slot) == DEBT_NONE && debt_load_seqcst(inner.slot) == DEBT_NONE
+    assert watch.strong_count() == 2u64
+    let _ = Atomic.into_inner(move lock_owner)
+    Shared.release<u64>(move watch)
+    AtomicShared.release<u64>(move a)
+}
+
+test "with and rcu link their debt for a trap unwind only inside an export frame" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(5u64))
+    let depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH)
+    let head: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+    let plain: u64 = a.with { _x => std.rt.tls_get(TLS_HELD_MUTEX) }
+    assert plain == head
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth + 1u64)
+    let value: u64 = debt_load_seqcst(atomic_addr_of(a.slot))
+    let owed: u64 = a.with { _x =>
+        let linked: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+        if linked == head { 0u64 } else { debt_load_seqcst(std.rt.atomic_load_at<u64>(linked.wrapping_add(MUTEX_NODE_OWNER), Ordering.Acquire)) }
+    }
+    assert owed == value
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == head
+    let seen = Atomic.new<u64>(0u64)
+    let replaced = a.rcu { current =>
+        let linked: u64 = std.rt.tls_get(TLS_HELD_MUTEX)
+        if linked != head { seen.store(debt_load_seqcst(std.rt.atomic_load_at<u64>(linked.wrapping_add(MUTEX_NODE_OWNER), Ordering.Acquire)), Ordering.Relaxed) }
+        Shared.new<u64>(current.with { x => x } + 1u64)
+    }
+    assert Atomic.into_inner(move seen) == value
+    assert std.rt.tls_get(TLS_HELD_MUTEX) == head
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+    Shared.release<u64>(move replaced)
+    assert a.with { x => x } == 6u64
+    AtomicShared.release<u64>(move a)
+}
+
+test "a thread inside an export frame keeps its debt node" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(1u64))
+    std.rt.debt_thread_node_release()
+    let depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH)
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth + 1u64)
+    assert a.with { x => x } == 1u64
+    let node: u64 = std.rt.tls_get(std.rt.TLS_DEBT_NODE)
+    assert node != 0u64
+    assert atomic_shared_node_state(node) == std.rt.DEBT_STATE_USED
+    assert a.with { x => x } == 1u64
+    assert std.rt.tls_get(std.rt.TLS_DEBT_NODE) == node
+    std.rt.tls_set(TLS_EXPORT_DEPTH, depth)
+    AtomicShared.release<u64>(move a)
+}
+
+test "a writer that never read reserves its node before it walks the list" {
+    let a = AtomicShared.new<u64>(Shared.new<u64>(1u64))
+    let reader: u64 = std.rt.debt_node_claim()
+    std.rt.debt_thread_node_release()
+    assert std.rt.tls_get(std.rt.TLS_DEBT_NODE) == 0u64
+    a.store(Shared.new<u64>(2u64))
+    assert std.rt.tls_get(std.rt.TLS_DEBT_NODE) != 0u64
+    std.rt.debt_node_release(reader)
+    AtomicShared.release<u64>(move a)
+}
+
+@derive(Copy)
+priv struct AtomicSharedJob { storage: u64, pinned: u64, ready_at: u64, stop_at: u64, need: u32, writer: bool, swaps: u64 }
+
+@derive(Copy)
+priv struct AtomicSharedTally { swapped: u64, idle_readers: u64, unstarted: u64 }
+
+priv fn atomic_shared_stress_reads(job: AtomicSharedJob) -> u64 {
+    loop (reads: u64 = 0u64, floor: u64 = 0u64) {
+        if std.rt.atomic_load_at<u32>(job.stop_at, Ordering.Acquire) != 0u32 { break reads }
+        let lent: u64 = debt_with_at<Vec<u64>, u64>(job.storage, |items: Vec<u64>| -> u64 { atomic_shared_uniform(items) })
+        let owned = shared_alias_raw<Vec<u64>>(debt_load_owned<Vec<u64>>(job.storage))
+        let kept: u64 = owned.with { items => atomic_shared_uniform(items) }
+        Shared.release<Vec<u64>>(move owned)
+        if lent < floor || kept < lent {
+            std.rt.atomic_store_at<u32>(job.stop_at, 2u32, Ordering.Release)
+            break 0u64
+        }
+        continue(reads + 2u64, kept)
+    }
+}
+
+priv fn atomic_shared_slow_path_only(storage: u64) -> bool {
+    let probe: DebtRead = debt_load<Vec<u64>>(storage)
+    let owned: bool = probe.slot == DEBT_NO_SLOT
+    debt_settle<Vec<u64>>(probe)
+    owned
+}
+
+priv fn atomic_shared_stress_writer(job: AtomicSharedJob) -> u64 {
+    let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_at, 1u32, Ordering.AcqRel)
+    loop {
+        if std.rt.atomic_load_at<u32>(job.ready_at, Ordering.Acquire) >= job.need { break () }
+        continue
+    }
+    for round in 1u64..=job.swaps {
+        let old = debt_swap_at<Vec<u64>>(job.storage, atomic_shared_filled(round))
+        let seen: u64 = old.with { items => atomic_shared_uniform(items) }
+        Shared.release<Vec<u64>>(move old)
+        if seen != round - 1u64 {
+            std.rt.atomic_store_at<u32>(job.stop_at, 2u32, Ordering.Release)
+            return 0u64
+        }
+    }
+    let _ = std.rt.atomic_cas_at<u32>(job.stop_at, 0u32, 1u32, Ordering.AcqRel, Ordering.Acquire)
+    job.swaps
+}
+
+priv fn atomic_shared_stress_worker(job: AtomicSharedJob) -> u64 {
+    if job.writer { return atomic_shared_stress_writer(job) }
+    let held: Vec<DebtRead> = []
+    if job.pinned != 0u64 {
+        for _ in 0u64..std.rt.DEBT_NODE_FAST_SLOTS { held.push(debt_load<Vec<u64>>(job.pinned)) }
+    }
+    let slow_before: bool = atomic_shared_slow_path_only(job.storage)
+    let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_at, 1u32, Ordering.AcqRel)
+    let reads: u64 = atomic_shared_stress_reads(job)
+    let slow_after: bool = atomic_shared_slow_path_only(job.storage)
+    for read in held { debt_settle<Vec<u64>>(read) }
+    if job.pinned != 0u64 && !(slow_before && slow_after) {
+        std.rt.atomic_store_at<u32>(job.stop_at, 3u32, Ordering.Release)
+    }
+    reads
+}
+
+priv fn atomic_shared_stress_threads(job: AtomicSharedJob, index: u64) -> AtomicSharedTally needs { std.sys.Threads } {
+    if index == job.need.to_u64() { return AtomicSharedTally { swapped: 0u64, idle_readers: 0u64, unstarted: 0u64 } }
+    let mine = AtomicSharedJob { writer: index == 0u64, ..job }
+    match std.sys.Thread.spawn(mine, { move own => atomic_shared_stress_worker(own) }) {
+        .Ok(handle) => {
+            let later: AtomicSharedTally = atomic_shared_stress_threads(job, index + 1u64)
+            let out: u64 = std.sys.Thread.join(move handle)
+            if index == 0u64 { return AtomicSharedTally { swapped: out, ..later } }
+            if out == 0u64 { return AtomicSharedTally { idle_readers: later.idle_readers + 1u64, ..later } }
+            later
+        }
+        .Err => {
+            let _ = std.rt.atomic_fetch_add_at<u32>(job.ready_at, job.need, Ordering.AcqRel)
+            std.rt.atomic_store_at<u32>(job.stop_at, 4u32, Ordering.Release)
+            AtomicSharedTally { swapped: 0u64, idle_readers: 0u64, unstarted: job.need.to_u64() - index }
+        }
+    }
+}
+
+priv fn atomic_shared_stress(pin_fast_slots: bool) -> u64 {
+    let a = AtomicShared.new<Vec<u64>>(atomic_shared_filled(0u64))
+    let pin = AtomicShared.new<Vec<u64>>(atomic_shared_filled(0u64))
+    let ready = Atomic.new<u32>(0u32)
+    let stop = Atomic.new<u32>(0u32)
+    let threads: u32 = 8u32
+    let swaps: u64 = 2000u64
+    let pinned: u64 = if pin_fast_slots { atomic_addr_of(pin.slot) } else { 0u64 }
+    let job = AtomicSharedJob { storage: atomic_addr_of(a.slot), pinned, ready_at: atomic_addr_of(ready), stop_at: atomic_addr_of(stop), need: threads, writer: false, swaps }
+    let tally: AtomicSharedTally = provide { std.sys.Threads.Live } { atomic_shared_stress_threads(job, 0u64) }
+    let stopped: u32 = Atomic.into_inner(move stop)
+    let readied: u32 = Atomic.into_inner(move ready)
+    let last = AtomicShared.into_inner<Vec<u64>>(move a)
+    let count: u64 = last.strong_count()
+    let final_value: u64 = last.with { items => atomic_shared_uniform(items) }
+    Shared.release<Vec<u64>>(move last)
+    let pin_last = AtomicShared.into_inner<Vec<u64>>(move pin)
+    let pin_count: u64 = pin_last.strong_count()
+    Shared.release<Vec<u64>>(move pin_last)
+    let faults: u64 = 0u64
+    if stopped != 1u32 { faults += 1u64 }
+    if readied != threads { faults += 2u64 }
+    if tally.swapped != swaps { faults += 4u64 }
+    if tally.idle_readers == threads.to_u64() - 1u64 { faults += 8u64 }
+    if count != 1u64 { faults += 16u64 }
+    if final_value != swaps { faults += 32u64 }
+    if pin_count != 1u64 { faults += 64u64 }
+    if tally.unstarted != 0u64 { faults += 128u64 }
+    faults
+}
+
+test "AtomicShared: 7 readers and 1 writer see whole, never older, values across 2,000 swaps" {
+    assert atomic_shared_stress(false) == 0u64
+}
+
+test "AtomicShared: readers whose fast slots are all taken read through the helping path across 2,000 swaps" {
+    assert atomic_shared_stress(true) == 0u64
+}
+
+priv fn atomic_shared_fiber_reader(storage: u64, rounds: u64) -> u64 {
+    loop (round: u64 = 0u64, floor: u64 = 1u64) {
+        if round == rounds { break floor }
+        let lent: u64 = debt_with_at<Vec<u64>, u64>(storage, |items: Vec<u64>| -> u64 {
+            let before: u64 = atomic_shared_uniform(items)
+            std.tasks.fiber_yield()
+            if atomic_shared_uniform(items) == before { before } else { 0u64 }
+        })
+        if lent < floor { break 0u64 }
+        std.tasks.fiber_yield()
+        continue(round + 1u64, lent)
+    }
+}
+
+priv fn atomic_shared_fiber_writer(storage: u64, rounds: u64) -> u64 {
+    for round in 2u64..=rounds + 1u64 {
+        Shared.release<Vec<u64>>(move debt_swap_at<Vec<u64>>(storage, atomic_shared_filled(round)))
+        std.tasks.fiber_yield()
+    }
+    rounds + 1u64
+}
+
+test "AtomicShared: fibers that yield inside with never lose their value to a concurrent store" (seed: u64) {
+    let probe = std.tasks.fiber_spawn(|| -> () { () })
+    std.tasks.fiber_join(probe)
+    if probe == 0u64 { return }
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let a = AtomicShared.new<Vec<u64>>(atomic_shared_filled(1u64))
+        let storage: u64 = atomic_addr_of(a.slot)
+        let lowest: u64 = scope {
+            let r1 = fork { atomic_shared_fiber_reader(storage, 6u64) }
+            let w = fork { atomic_shared_fiber_writer(storage, 6u64) }
+            let r2 = fork { atomic_shared_fiber_reader(storage, 6u64) }
+            let r3 = fork { atomic_shared_fiber_reader(storage, 6u64) }
+            let a1: u64 = match std.tasks.Task.join(move r1) { Result.Ok(value) => value, Result.Err { .. } => 0u64 }
+            let wrote: u64 = match std.tasks.Task.join(move w) { Result.Ok(value) => value, Result.Err { .. } => 0u64 }
+            let a2: u64 = match std.tasks.Task.join(move r2) { Result.Ok(value) => value, Result.Err { .. } => 0u64 }
+            let a3: u64 = match std.tasks.Task.join(move r3) { Result.Ok(value) => value, Result.Err { .. } => 0u64 }
+            if wrote != 7u64 { 0u64 } else { std.num.min(a1, std.num.min(a2, a3)) }
+        }
+        assert lowest >= 1u64
+        let last = AtomicShared.into_inner<Vec<u64>>(move a)
+        assert last.strong_count() == 1u64
+        assert last.with { items => atomic_shared_uniform(items) } == 7u64
+        Shared.release<Vec<u64>>(move last)
+    }
+}
